@@ -4,7 +4,7 @@
 
 ### Censored-data biostatistics for rare-disease clinical trial planning
 
-![License](https://img.shields.io/badge/license-Apache%202.0-blue)
+License: PolyForm Noncommercial 1.0.0
 ![Use](https://img.shields.io/badge/use-Research%20Use%20Only-orange)
 ![Tests](https://img.shields.io/badge/tests-56%20passing-brightgreen)
 ![Validation](https://img.shields.io/badge/validation-synthetic%20%2B%20exploratory%20RUSH2A-informational)
