@@ -416,6 +416,8 @@ With gratitude to the USH2A research and patient community.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) for full terms.
+K-KODE Bio is source-available under the PolyForm Noncommercial License 1.0.0: https://polyformproject.org/licenses/noncommercial/1.0.0
 
-The current version is open source under Apache 2.0. Future enterprise features will be developed in a separate private repository.
+Free for research, educational, and other noncommercial use. Commercial use requires a separate license from Élite Architecture Intelligence Inc. Contact: eric@eaiinc.ca
+
+Version 55 was published under Apache 2.0 and remains available under those terms. All later versions are PolyForm Noncommercial 1.0.0 only.
