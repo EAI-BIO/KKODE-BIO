@@ -807,6 +807,69 @@ def _numerical_hessian_se(x0: np.ndarray, x: np.ndarray, g_y: np.ndarray,
  
  
 CANDIDATE_MODELS = ["Linear", "Square-Root", "Log-Exponential", "Power-Law"]
+
+
+def _prior_interval_report(model: str, sd_prior: str, g_y: np.ndarray, t: np.ndarray,
+                           group_codes: np.ndarray, mu_a_center: float) -> Dict[str, Any]:
+    """Maps the Bayesian model's priors to what they imply, as 95% intervals.
+
+    Reviewer feedback: state what each prior says about the plausible range of
+    its parameter, then ask whether that range is reasonable for this data.
+    Normal priors get a central 95% interval; SD priors (half-normal or
+    half-Cauchy) get the value they put 95% of their mass below. The residual
+    SD prior is compared with a rough, data-based residual SD (median of
+    per-unit straight-line fits on the model scale; floor-censored readings
+    are included at the floor, so it is approximate)."""
+    z = float(stats.norm.ppf(0.975))
+    sd_scales = {"sigma": 0.75, "between-unit intercept SD": 1.5, "between-unit slope SD": 0.75}
+    if sd_prior == "halfnormal":
+        upper = {k: float(stats.halfnorm.ppf(0.95, scale=v)) for k, v in sd_scales.items()}
+    else:
+        upper = {k: float(stats.halfcauchy.ppf(0.95, scale=v)) for k, v in sd_scales.items()}
+    mu_b_lo, mu_b_hi = -z * 1.5, z * 1.5
+    out: Dict[str, Any] = {
+        "mu_a_population_intercept_95pct": [mu_a_center - z * 3.0, mu_a_center + z * 3.0],
+        "mu_b_population_slope_95pct_per_year": [float(mu_b_lo), float(mu_b_hi)],
+        "sd_priors_95pct_upper_bound": upper,
+        "sd_prior_family": sd_prior,
+    }
+    if model in ("Log-Exponential", "Power-Law"):
+        out["mu_b_in_plain_terms"] = (
+            f"On the log scale, a slope of {mu_b_lo:.2f} to {mu_b_hi:.2f} per unit of the predictor "
+            f"corresponds to the endpoint being multiplied by about {float(np.exp(mu_b_lo)):.3g} to "
+            f"{float(np.exp(mu_b_hi)):.3g} per unit of the predictor (very wide, i.e. minimally informative)."
+        )
+    else:
+        out["mu_b_in_plain_terms"] = (
+            f"The slope prior allows a change of about {mu_b_lo:.2f} to {mu_b_hi:.2f} model-scale units "
+            "per year (minimally informative)."
+        )
+    try:
+        resid_sds = []
+        for code in np.unique(group_codes):
+            m = group_codes == code
+            if m.sum() >= 3 and np.ptp(t[m]) > 0:
+                slope, intercept = np.polyfit(t[m], g_y[m], 1)
+                r = g_y[m] - (intercept + slope * t[m])
+                resid_sds.append(float(np.sqrt(np.sum(r ** 2) / max(m.sum() - 2, 1))))
+        if resid_sds:
+            ref = float(np.median(resid_sds))
+            out["data_reference_residual_sd_rough"] = ref
+            ratio = upper["sigma"] / ref if ref > 0 else None
+            out["sigma_prior_upper_bound_over_data_residual_sd"] = ratio
+            if ratio is not None:
+                if ratio < 2:
+                    out["sigma_prior_note"] = ("The prior's 95% upper bound is close to the data's typical "
+                                               "residual SD; the prior may be too tight for this data.")
+                elif ratio > 50:
+                    out["sigma_prior_note"] = ("The prior's 95% upper bound is more than 50 times the data's "
+                                               "typical residual SD; very weakly informative.")
+                else:
+                    out["sigma_prior_note"] = ("The prior's 95% upper bound sits comfortably above the data's "
+                                               "typical residual SD without being extreme.")
+    except Exception as exc:
+        out["data_reference_error"] = f"{type(exc).__name__}: {exc}"
+    return out
  
  
 class KKodeApexEngine:
@@ -1978,6 +2041,9 @@ class KKodeApexEngine:
         - Convergence now requires r_hat < 1.01 and bulk/tail ESS > 400 for
           EVERY top-level parameter (not only mu_b), plus zero divergences.
         - trace_plot_path: optional file path; saves trace plots to inspect.
+        - prior_95pct_intervals (in the result): what each prior implies as a
+          95% interval, plus a comparison of the residual-SD prior with the
+          data's own rough residual SD.
 
         Fits a single, given model form directly (the Jacobian fix only
         matters for cross-model AICc comparison). Audit 2: uses the model's
@@ -2018,6 +2084,9 @@ class KKodeApexEngine:
         coords = {"patient": patient_uniques, "re_dim": ["intercept", "slope"]}
  
         prior_predictive_summary = None
+        prior_interval_summary = _prior_interval_report(
+            model, sd_prior, np.asarray(g_y_recorded, dtype=float), np.asarray(t, dtype=float),
+            patient_codes, float(np.mean(g_y_recorded)))
         try:
             with pm.Model(coords=coords) as _:
                 mu_a = pm.Normal("mu_a", mu=float(np.mean(g_y_recorded)), sigma=3.0)
@@ -2139,6 +2208,7 @@ class KKodeApexEngine:
             "sampler_settings": {"draws": draws, "tune": tune, "chains": chains,
                                  "target_accept": target_accept},
             "prior_predictive_check": prior_predictive_summary,
+            "prior_95pct_intervals": prior_interval_summary,
             "trace_plot_path": trace_plot_path,
             "correlated_random_effects": correlated_random_effects,
             "intercept_slope_correlation": re_correlation,
