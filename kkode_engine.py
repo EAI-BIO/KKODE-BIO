@@ -1552,8 +1552,8 @@ class KKodeApexEngine:
                 )
                 if bnlme and "error" not in bnlme and not bnlme.get("convergence_ok"):
                     bnlme = self.fit_bayesian_censored_nlme(
-                        model=primary_model, draws=1500, tune=1500, chains=4,
-                        target_accept=0.95, correlated_random_effects=correlated_random_effects,
+                        model=primary_model, draws=3000, tune=3000, chains=4,
+                        target_accept=0.98, correlated_random_effects=correlated_random_effects,
                         random_seed=99,
                     )
             if not bnlme or "error" in bnlme or not bnlme.get("convergence_ok"):
@@ -1957,12 +1957,28 @@ class KKodeApexEngine:
         self.censored_population_results = out
         return out
  
-    def fit_bayesian_censored_nlme(self, model: str = "Log-Exponential", draws: int = 600,
-                                   tune: int = 600, chains: int = 2, target_accept: float = 0.9,
+    def fit_bayesian_censored_nlme(self, model: str = "Log-Exponential", draws: int = 1500,
+                                   tune: int = 1500, chains: int = 4, target_accept: float = 0.95,
                                    random_seed: int = 42,
-                                   correlated_random_effects: bool = True) -> Dict[str, Any]:
+                                   correlated_random_effects: bool = True,
+                                   sd_prior: str = "halfnormal",
+                                   run_prior_predictive: bool = True,
+                                   trace_plot_path: Optional[str] = None) -> Dict[str, Any]:
         """Hierarchical Bayesian mixed-effects model using PyMC's pm.Censored.
- 
+
+        Reviewer-feedback update (external biostatistics review):
+        - Sampling defaults raised (1500 draws / 1500 tune / 4 chains / 0.95)
+          so the default is analysis-grade, not a smoke test.
+        - sd_prior: "halfnormal" (default, unchanged scales) or "halfcauchy"
+          (same scales) for the residual and random-effect SDs, so prior
+          sensitivity can be checked. See compare_prior_sensitivity().
+        - run_prior_predictive: simulates data from the priors alone and
+          reports whether they imply plausible values (the check that the
+          priors are sensible on the model's own scale).
+        - Convergence now requires r_hat < 1.01 and bulk/tail ESS > 400 for
+          EVERY top-level parameter (not only mu_b), plus zero divergences.
+        - trace_plot_path: optional file path; saves trace plots to inspect.
+
         Fits a single, given model form directly (the Jacobian fix only
         matters for cross-model AICc comparison). Audit 2: uses the model's
         own predictor (log(t + epsilon) for Power-Law). Each eye/modeling
@@ -1973,6 +1989,9 @@ class KKodeApexEngine:
             import arviz as az
         except ImportError:
             return {"error": "pymc/arviz not installed. Run: pip install pymc arviz"}
+        if sd_prior not in ("halfnormal", "halfcauchy"):
+            return {"error": "sd_prior must be 'halfnormal' or 'halfcauchy'."}
+        _HalfSD = pm.HalfNormal if sd_prior == "halfnormal" else pm.HalfCauchy
  
         if self.clean_df.empty:
             self.clean_and_transform()
@@ -1998,14 +2017,15 @@ class KKodeApexEngine:
         patient_codes, patient_uniques = pd.factorize(df["group_id"])
         coords = {"patient": patient_uniques, "re_dim": ["intercept", "slope"]}
  
+        prior_predictive_summary = None
         try:
             with pm.Model(coords=coords) as _:
                 mu_a = pm.Normal("mu_a", mu=float(np.mean(g_y_recorded)), sigma=3.0)
                 mu_b = pm.Normal("mu_b", mu=0.0, sigma=1.5)
-                sigma = pm.HalfNormal("sigma", sigma=0.75)
+                sigma = _HalfSD("sigma", 0.75)
  
                 if correlated_random_effects:
-                    sd_dist = pm.HalfNormal.dist(sigma=[1.5, 0.75], shape=2)
+                    sd_dist = _HalfSD.dist([1.5, 0.75], shape=2)
                     chol, corr, stds = pm.LKJCholeskyCov(
                         "chol_cov", n=2, eta=2.0, sd_dist=sd_dist, compute_corr=True,
                     )
@@ -2016,8 +2036,8 @@ class KKodeApexEngine:
                     a_i = ab_i[:, 0]
                     b_i = ab_i[:, 1]
                 else:
-                    tau_a = pm.HalfNormal("tau_a", sigma=1.5)
-                    tau_b = pm.HalfNormal("tau_b", sigma=0.75)
+                    tau_a = _HalfSD("tau_a", 1.5)
+                    tau_b = _HalfSD("tau_b", 0.75)
                     a_raw = pm.Normal("a_raw", mu=0.0, sigma=1.0, dims="patient")
                     b_raw = pm.Normal("b_raw", mu=0.0, sigma=1.0, dims="patient")
                     a_i = pm.Deterministic("a_i", a_raw * tau_a, dims="patient")
@@ -2026,6 +2046,22 @@ class KKodeApexEngine:
                 pred = (mu_a + a_i[patient_codes]) + (mu_b + b_i[patient_codes]) * t
                 latent = pm.Normal.dist(mu=pred, sigma=sigma)
                 pm.Censored("obs", latent, lower=g_floor, upper=g_ceiling, observed=g_y_recorded)
+                if run_prior_predictive:
+                    try:
+                        prior_pred = pm.sample_prior_predictive(
+                            draws=500, random_seed=random_seed, var_names=["obs"])
+                        sim = np.asarray(prior_pred.prior_predictive["obs"]).ravel()
+                        lo_obs, hi_obs = float(np.min(g_y_recorded)), float(np.max(g_y_recorded))
+                        pad = max(hi_obs - lo_obs, 1e-6)
+                        plausible = (sim >= lo_obs - 2 * pad) & (sim <= hi_obs + 2 * pad)
+                        prior_predictive_summary = {
+                            "fraction_within_plausible_range": float(np.mean(plausible)),
+                            "simulated_5th_95th_percentile": [float(np.percentile(sim, 5)), float(np.percentile(sim, 95))],
+                            "observed_range_on_model_scale": [lo_obs, hi_obs],
+                            "plausible_range_used": [lo_obs - 2 * pad, hi_obs + 2 * pad],
+                        }
+                    except Exception as e:
+                        prior_predictive_summary = {"error": f"prior predictive check failed: {e}"}
                 trace = pm.sample(draws=draws, tune=tune, chains=chains, target_accept=target_accept,
                                   progressbar=False, random_seed=random_seed,
                                   cores=max(1, min(chains, os.cpu_count() or 1)))
@@ -2046,6 +2082,23 @@ class KKodeApexEngine:
             hdi_vals = mu_b_hdi_raw.values
         hdi_low, hdi_high = float(np.min(hdi_vals)), float(np.max(hdi_vals))
         r_hat_mu_b = float(summ.loc["mu_b", "r_hat"])
+        # Reviewer feedback: check ALL top-level parameters, not only mu_b.
+        r_hat_max = float(np.nanmax(summ["r_hat"].values))
+        ess_bulk_min = float(np.nanmin(summ["ess_bulk"].values))
+        ess_tail_min = float(np.nanmin(summ["ess_tail"].values))
+        worst_param_rhat = str(summ["r_hat"].idxmax())
+        if trace_plot_path:
+            try:
+                import matplotlib
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+                az.plot_trace(trace, var_names=var_names_for_summary)
+                plt.tight_layout()
+                plt.savefig(trace_plot_path, dpi=120)
+                plt.close("all")
+            except Exception as e:
+                logging.warning("Could not save trace plot: %s", e)
+                trace_plot_path = None
         n_divergences = int(trace.sample_stats["diverging"].sum()) if "diverging" in trace.sample_stats else None
  
         if correlated_random_effects:
@@ -2075,8 +2128,18 @@ class KKodeApexEngine:
             "between_patient_slope_sd": between_patient_slope_sd,
             "residual_sd": float(trace.posterior["sigma"].mean()),
             "r_hat_mu_b": r_hat_mu_b,
+            "r_hat_max_all_parameters": r_hat_max,
+            "r_hat_worst_parameter": worst_param_rhat,
+            "ess_bulk_min": ess_bulk_min,
+            "ess_tail_min": ess_tail_min,
             "n_divergences": n_divergences,
-            "convergence_ok": bool(r_hat_mu_b < 1.05 and (n_divergences or 0) == 0),
+            "convergence_ok": bool(r_hat_max < 1.01 and ess_bulk_min > 400 and ess_tail_min > 400
+                                   and (n_divergences or 0) == 0),
+            "sd_prior": sd_prior,
+            "sampler_settings": {"draws": draws, "tune": tune, "chains": chains,
+                                 "target_accept": target_accept},
+            "prior_predictive_check": prior_predictive_summary,
+            "trace_plot_path": trace_plot_path,
             "correlated_random_effects": correlated_random_effects,
             "intercept_slope_correlation": re_correlation,
             "random_effects_structure": (
@@ -2096,12 +2159,42 @@ class KKodeApexEngine:
         }
         if not result["convergence_ok"]:
             result["convergence_warning"] = (
-                "r_hat elevated and/or divergences present - increase draws/tune/target_accept "
-                "before trusting this estimate for a real decision."
+                "Convergence criteria not met (need r_hat < 1.01 and ESS > 400 for all "
+                "parameters, and no divergences) - inspect trace plots and increase "
+                "draws/tune/target_accept before trusting this estimate for a real decision."
             )
         self.bayesian_censored_nlme_results = result
         return result
  
+    def compare_prior_sensitivity(self, model: str = "Log-Exponential", **kwargs) -> Dict[str, Any]:
+        """Refit with half-normal and half-Cauchy SD priors and report how much
+        the headline decay rate moves. Small differences mean the conclusion
+        does not depend on the prior choice. Does not overwrite the stored
+        bayesian_censored_nlme_results."""
+        stored = self.bayesian_censored_nlme_results
+        runs = {}
+        for name in ("halfnormal", "halfcauchy"):
+            runs[name] = self.fit_bayesian_censored_nlme(model=model, sd_prior=name, **kwargs)
+        self.bayesian_censored_nlme_results = stored
+        out = {"model_form": model, "runs": {}}
+        for name, r in runs.items():
+            if not r or "error" in r:
+                out["runs"][name] = {"error": (r or {}).get("error", "no result")}
+                continue
+            out["runs"][name] = {
+                "decay_rate": r["population_mean_decay_rate"],
+                "decay_rate_95pct_hdi": r["population_mean_decay_rate_95pct_hdi"],
+                "between_patient_slope_sd": r["between_patient_slope_sd"],
+                "convergence_ok": r["convergence_ok"],
+            }
+        a, b = out["runs"].get("halfnormal", {}), out["runs"].get("halfcauchy", {})
+        if "decay_rate" in a and "decay_rate" in b:
+            out["decay_rate_difference"] = b["decay_rate"] - a["decay_rate"]
+            width = a["decay_rate_95pct_hdi"][1] - a["decay_rate_95pct_hdi"][0]
+            out["difference_as_fraction_of_hdi_width"] = (
+                abs(out["decay_rate_difference"]) / width if width > 0 else None)
+        return out
+
     def select_form_by_population_fit(self) -> Dict[str, Any]:
         """Cohort-level form selection. When per-eye Akaike weights are close
         (few visits per eye give little power), compare the four forms with the
