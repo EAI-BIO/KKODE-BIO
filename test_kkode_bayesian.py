@@ -99,6 +99,23 @@ def test_bad_prior_name_is_refused():
     assert "error" in r and "sd_prior" in r["error"], r
 
 
+def test_prior_intervals_are_reported_and_match_hand_calculation():
+    e = make_engine(make_log_cohort(slope=0.5, seed=7))
+    r = e.fit_bayesian_censored_nlme(model="Log-Exponential", run_prior_predictive=False,
+                                     draws=200, tune=200, chains=2)
+    pi = r["prior_95pct_intervals"]
+    # Normal(0, 1.5): central 95% interval is +/- 1.96 * 1.5
+    lo, hi = pi["mu_b_population_slope_95pct_per_year"]
+    assert abs(hi - 2.94) < 0.01 and abs(lo + 2.94) < 0.01, pi
+    # HalfNormal(0.75): 95% of its mass lies below about 1.47
+    assert abs(pi["sd_priors_95pct_upper_bound"]["sigma"] - 1.47) < 0.01, pi
+    assert pi["data_reference_residual_sd_rough"] > 0 and "sigma_prior_note" in pi, pi
+    # half-Cauchy puts much more weight in the tail than half-normal
+    r2 = e.fit_bayesian_censored_nlme(model="Log-Exponential", sd_prior="halfcauchy",
+                                      run_prior_predictive=False, draws=200, tune=200, chains=2)
+    assert r2["prior_95pct_intervals"]["sd_priors_95pct_upper_bound"]["sigma"] > 5 * 1.47, r2["prior_95pct_intervals"]
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
